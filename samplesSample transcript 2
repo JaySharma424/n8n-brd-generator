@@ -1,0 +1,42 @@
+PROJECT: Returns and Refunds Portal
+MEETING: Requirements workshop, Kestrel Retail (fictional company and people)
+DATE: 18 November 2026
+ATTENDEES: Anita Desai (Business Analyst), Vikram Shah (Customer Support Head), Pooja Menon (Warehouse Operations Manager), Sandeep Iyer (Finance Controller), Farah Khan (Engineering Lead)
+
+Anita: Thanks for joining. The goal is to let customers request returns online and track their refunds, instead of calling support. Vikram, what is the problem today?
+
+Vikram: About 40 percent of our support calls are "where is my refund". Customers must be able to raise a return request from their order page, choose a reason, and upload a photo if the item is damaged. The return window is 10 days from delivery.
+
+Pooja: From the warehouse side, a pickup must be scheduled automatically with our courier partner, and a return label has to be generated. When the item reaches the warehouse we do a quality check, and only after that should the refund be triggered.
+
+Sandeep: Refunds must go back to the original payment method. Any refund above 20,000 rupees needs finance approval before release. Also, every refund must be reconciled in our ledger daily, otherwise our month-end closing breaks.
+
+Vikram: Customers should get an SMS and an email at every status change: requested, pickup scheduled, received, and refunded.
+
+Farah: Vikram, is the return window really 10 days? I thought the policy was 7.
+
+Vikram: You are right, sorry. It is 7 days from delivery. Please ignore the 10.
+
+Anita: Anything else on the customer side?
+
+Vikram: The portal must be easy to use.
+
+Anita: What does easy mean for you?
+
+Vikram: Let me think about that and come back to it.
+
+Pooja: Someone asked about loyalty points and store credit for returns. That is not in scope for this release.
+
+Vikram: Agreed, leave it out.
+
+Farah: Two things from engineering. First, I am assuming the order management system already exposes an API for order and delivery status. If not, the integration takes much longer. I have not confirmed this with that team. Second, the courier partner's API has had downtime before. If label generation fails, pickups will be delayed. That is a risk.
+
+Sandeep: The budget is 12 lakh rupees, and we must go live before 15 January 2027 for the winter sale.
+
+Farah: Support agents will also want an internal dashboard to see and override return status. That is secondary. We can do it if time permits.
+
+Anita: One more question. Who decides partial refunds for damaged but usable items?
+
+Sandeep: That is open. The policy team has not decided yet.
+
+Anita: Thanks, everyone. I will send the draft requirements by Monday.
