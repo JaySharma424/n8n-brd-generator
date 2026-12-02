@@ -1,0 +1,52 @@
+PROJECT: Digital Account Opening with e-KYC
+MEETING: Requirements call, Northbridge Finserv (fictional company and people)
+DATE: 20 November 2026
+ATTENDEES: Rohan Gupta (Business Analyst), Meenal Joshi (Product Owner), Kabir Singh (Head of Operations), Latha Reddy (Engineering Manager), Imran Sheikh (Fraud Analyst)
+
+Rohan: Okay, is everyone here? Latha, can you hear me?
+
+Latha: Yes, yes. Sorry, my Wi-Fi is terrible today. Did you watch the match last night, by the way?
+
+Meenal: Please don't start, we lost. Anyway, let's focus. Rohan, go ahead.
+
+Rohan: The goal is a digital account opening flow with e-KYC, so new customers can open a savings account without visiting a branch.
+
+Meenal: The customer should be able to finish onboarding entirely on their phone. That is a must. Personal details, ID document upload, selfie, done.
+
+Kabir: From operations, our team must be able to see every application in a queue with its status, and manually approve or reject the flagged ones. Today we are buried in paper.
+
+Latha: The coffee machine on our floor is broken again, by the way. Okay, sorry. Technically, we need to integrate with the ID verification vendor's API, and do face match on the selfie.
+
+Imran: On fraud, duplicate applications with the same ID number must be blocked automatically. And any application from a device linked to more than three accounts should be flagged. Actually, I am not sure about three, maybe it should be five. Let's decide later.
+
+Meenal: Can we get the whole thing done in 10 minutes for the customer?
+
+Kabir: No, no. Five minutes is what we promised the board. Let's say five.
+
+Rohan: So the target is five minutes?
+
+Kabir: Yes, five.
+
+Meenal: Dr. Sharma from compliance is not here, but she told me our compliance policy needs every application's data and selfie to be stored encrypted and retained for 8 years. I don't know exactly who signs this off.
+
+Latha: Retaining for 8 years is a storage cost question, we would need to size it. Also, sorry, I am assuming the vendor sandbox is available from December. If it isn't, we are delayed.
+
+Imran: And the vendor has had outages, I remember. If face match is down, customers will get stuck. That is a risk.
+
+Kabir: Lunch is at one, by the way. I am starving.
+
+Meenal: Okay, WhatsApp-based onboarding. We are not doing that in this phase. Definitely not.
+
+Kabir: Fine. Customers also need an SMS when the account is opened, or if something is rejected, with the reason.
+
+Meenal: Maybe a referral bonus? Hmm, let's not go there now. Forget I said it.
+
+Latha: Launch date?
+
+Meenal: End of February 2027, tentative.
+
+Rohan: And the budget?
+
+Meenal: Not finalized. Finance is still reviewing it.
+
+Rohan: Okay, I will write it up and share it.
