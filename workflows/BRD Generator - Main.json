@@ -1,1 +1,874 @@
-
+ {
+  "name": "BRD Generator - Main",
+  "nodes": [
+    {
+      "parameters": {
+        "jsCode": "const f = $input.first().json;\n\n// Works for the first pass (form fields) and for retry loops later\nconst transcript = f.transcript ?? f['Transcript'];\nconst project = f.project ?? f['Project name'];\nconst meetingDate = f.meeting_date ?? f['Meeting date'];\nconst jiraKey = String(f.jira_key ?? f['Jira project key'] ?? '').trim().toUpperCase();\nif (!/^[A-Z][A-Z0-9_]+$/.test(jiraKey)) {\n  throw new Error('Invalid Jira project key \"' + jiraKey + '\". Use the short letter code of the project, e.g. LMP, not a number.');\n}\nconst retryCount = f.retry_count ?? 0;\nconst previousError = f.previous_error ?? '';\n\nconst SYSTEM = `You are a senior business analyst. Convert the meeting transcript into structured requirements documentation.\n\nRULES\n1. Use ONLY information stated in the transcript. Never invent stakeholders, requirements, numbers, or dates.\n2. Every requirement, assumption, constraint, and risk MUST include \"source_quote\": an exact, verbatim excerpt (max 200 characters) copied from the transcript. Do not paraphrase the quote.\n3. If something is implied but not clearly stated, still include it but set \"confidence\" to \"low\".\n4. Priority (MoSCoW): \"must\" for words like required, critical, mandatory; \"should\" for important or expected; \"could\" for nice-to-have; \"wont\" for explicitly excluded. If no priority is stated, use \"should\" with confidence \"low\".\n5. Write one or more user stories per functional requirement, each with at least 2 acceptance criteria in Given/When/Then form, and list the requirement IDs it covers.\n6. Put unanswered questions in \"open_questions\" instead of guessing.\n7. Use IDs R-001, R-002... for requirements and US-001, US-002... for stories.\n8. Return valid JSON matching the schema. No markdown, no commentary.`;\n\nconst S = { type: 'STRING' };\nconst en = (...v) => ({ type: 'STRING', enum: v });\nconst arr = (items) => ({ type: 'ARRAY', items });\nconst obj = (props) => ({ type: 'OBJECT', properties: props, required: Object.keys(props) });\n\nconst schema = obj({\n  meeting_summary: S,\n  stakeholders: arr(obj({ name: S, role: S, concerns: S })),\n  requirements: arr(obj({\n    id: S, type: en('functional', 'non_functional'), title: S, description: S,\n    priority: en('must', 'should', 'could', 'wont'),\n    confidence: en('high', 'medium', 'low'), source_quote: S\n  })),\n  user_stories: arr(obj({\n    id: S, title: S, as_a: S, i_want: S, so_that: S,\n    requirement_ids: arr(S),\n    acceptance_criteria: arr(obj({ given: S, when: S, then: S }))\n  })),\n  assumptions: arr(obj({ text: S, source_quote: S })),\n  constraints: arr(obj({ text: S, source_quote: S })),\n  risks: arr(obj({ description: S, impact: en('high', 'medium', 'low'), source_quote: S })),\n  open_questions: arr(obj({ question: S, suggested_owner: S }))\n});\n\nlet userText = `Project: ${project}\\nMeeting date: ${meetingDate}\\n\\nTRANSCRIPT:\\n${transcript}`;\nif (previousError) {\n  userText += `\\n\\nYour previous output was rejected for this reason: ${previousError}\\nFix it and return corrected JSON.`;\n}\n\nreturn [{\n  json: {\n    project, meeting_date: meetingDate, jira_key: jiraKey, transcript,\n    retry_count: retryCount, previous_error: previousError,\n    started_at: f.started_at ?? new Date().toISOString(),\n    body: {\n      systemInstruction: { parts: [{ text: SYSTEM }] },\n      contents: [{ role: 'user', parts: [{ text: userText }] }],\n      generationConfig: {\n        temperature: 0.2,\n        responseMimeType: 'application/json',\n        responseSchema: schema\n      }\n    }\n  }\n}];"
+      },
+      "id": "b84399a2-a79f-422b-b558-95373e2044c0",
+      "name": "Build prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        -96
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $('Build prompt').first().json;\nconst resp = $input.first().json;\n\nconst norm = (s) => String(s ?? '')\n  .toLowerCase()\n  .replace(/[\\u2018\\u2019]/g, \"'\")\n  .replace(/[\\u201C\\u201D]/g, '\"')\n  .replace(/\\s+/g, ' ')\n  .trim();\nconst cleanQuote = (q) => norm(q).replace(/^(\\.\\.\\.|…)+|(\\.\\.\\.|…)+$/g, '').trim();\nconst transcriptNorm = norm(ctx.transcript);\n\nconst errors = [];\nlet data = null;\n\n// 1) Parse\ntry {\n  const parts = resp.candidates?.[0]?.content?.parts ?? [];\n  const text = parts.filter(p => p.text && !p.thought).map(p => p.text).join('')\n    .replace(/```json|```/g, '').trim();\n  data = JSON.parse(text);\n} catch (e) {\n  errors.push('Output was not valid JSON: ' + String(e.message).slice(0, 150));\n}\n\nconst stats = {};\n\nif (data) {\n  // 2) Structure (enum values are already enforced by Gemini's responseSchema)\n  const KEYS = ['stakeholders', 'requirements', 'user_stories', 'assumptions', 'constraints', 'risks', 'open_questions'];\n  for (const k of KEYS) if (!Array.isArray(data[k])) errors.push(`Missing or invalid array: ${k}`);\n\n  if (errors.length === 0) {\n    const reqIds = new Set();\n    for (const r of data.requirements) {\n      if (reqIds.has(r.id)) errors.push(`Duplicate requirement id ${r.id}`);\n      reqIds.add(r.id);\n    }\n    const storyIds = new Set();\n    for (const s of data.user_stories) {\n      if (storyIds.has(s.id)) errors.push(`Duplicate story id ${s.id}`);\n      storyIds.add(s.id);\n      if (!Array.isArray(s.acceptance_criteria) || s.acceptance_criteria.length < 2) {\n        errors.push(`${s.id} has fewer than 2 acceptance criteria`);\n      }\n      for (const rid of (s.requirement_ids ?? [])) {\n        if (!reqIds.has(rid)) errors.push(`${s.id} links to unknown requirement ${rid}`);\n      }\n    }\n  }\n\n  // 3) Trust: verify every source quote against the transcript\n  if (errors.length === 0) {\n    const check = (item) => {\n      const q = cleanQuote(item.source_quote);\n      item.quote_verified = q.length >= 8 && transcriptNorm.includes(q);\n      item.needs_review = !item.quote_verified || item.confidence === 'low';\n    };\n    data.requirements.forEach(check);\n    data.assumptions.forEach(check);\n    data.constraints.forEach(check);\n    data.risks.forEach(check);\n\n    const reqs = data.requirements;\n    stats.requirements = reqs.length;\n    stats.stories = data.user_stories.length;\n    stats.risks = data.risks.length;\n    stats.open_questions = data.open_questions.length;\n    stats.quote_failures = reqs.filter(r => !r.quote_verified).length;\n    stats.flagged = reqs.filter(r => r.needs_review).length;\n    stats.unsupported_rate = reqs.length ? +(stats.quote_failures / reqs.length).toFixed(3) : 0;\n  }\n}\n\nconst valid = errors.length === 0;\nreturn [{\n  json: {\n    project: ctx.project, meeting_date: ctx.meeting_date, jira_key: ctx.jira_key,\n    transcript: ctx.transcript, started_at: ctx.started_at,\n    valid, errors, error_text: errors.join('; '),\n    retry_count: valid ? ctx.retry_count : ctx.retry_count + 1,\n    previous_error: valid ? '' : errors.join('; ').slice(0, 500),\n    data, stats,\n    usage: resp.usageMetadata ?? null, model: resp.modelVersion ?? null\n  }\n}];"
+      },
+      "id": "cd821954-7422-41cf-b0c8-f5af60b6c266",
+      "name": "Check output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        -96
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "id": "baa5b262-237c-445e-bf55-7a60521d580b",
+                    "leftValue": "={{ $json.valid }}",
+                    "rightValue": "",
+                    "operator": {
+                      "type": "boolean",
+                      "operation": "true",
+                      "singleValue": true
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "id": "5f3a53ba-942e-41c1-bb92-4be463884d07",
+                    "leftValue": "={{ !$json.valid && $json.retry_count <= 2 }}",
+                    "rightValue": "",
+                    "operator": {
+                      "type": "boolean",
+                      "operation": "true",
+                      "singleValue": true
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "5e1eaa4f-0378-4b56-85d7-b7bc950771a7",
+      "name": "Route result",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.5,
+      "position": [
+        1104,
+        -96
+      ],
+      "notesInFlow": true,
+      "retryOnFail": true,
+      "maxTries": 2
+    },
+    {
+      "parameters": {
+        "jsCode": "const j = $json;\nconst d = j.data;\nconst cell = (s) => String(s ?? '').replace(/\\|/g, '\\\\|').replace(/\\s*\\n\\s*/g, ' ');\nconst flag = (x) => (x.needs_review ? 'REVIEW' : 'ok');\nconst L = [];\n\nL.push(`# Business Requirements Document: ${j.project}`);\nL.push(`_Source meeting: ${j.meeting_date}. Draft generated by n8n + Gemini for BA review. Items marked REVIEW had a low confidence score or a source quote that could not be verified in the transcript._`, '');\n\nL.push('## 1. Meeting summary', d.meeting_summary, '');\n\nL.push('## 2. Stakeholders', '| Name | Role | Concerns |', '|---|---|---|');\nd.stakeholders.forEach(s => L.push(`| ${cell(s.name)} | ${cell(s.role)} | ${cell(s.concerns)} |`));\nL.push('');\n\nL.push('## 3. Requirements', '| ID | Type | Priority | Requirement | Review | Source quote |', '|---|---|---|---|---|---|');\nd.requirements.forEach(r => L.push(`| ${r.id} | ${r.type} | ${r.priority} | **${cell(r.title)}**: ${cell(r.description)} | ${flag(r)} | \"${cell(r.source_quote)}\" |`));\nL.push('');\n\nL.push('## 4. User stories');\nd.user_stories.forEach(s => {\n  L.push(`### ${s.id}: ${s.title}`);\n  L.push(`As a ${s.as_a}, I want ${s.i_want}, so that ${s.so_that}.`);\n  L.push(`Linked requirements: ${(s.requirement_ids ?? []).join(', ')}`, '', 'Acceptance criteria:');\n  s.acceptance_criteria.forEach((c, i) => L.push(`${i + 1}. Given ${c.given}, when ${c.when}, then ${c.then}`));\n  L.push('');\n});\n\nL.push('## 5. Assumptions');\nd.assumptions.forEach(a => L.push(`- ${a.text} (${flag(a)}) \"${cell(a.source_quote)}\"`));\nL.push('', '## 6. Constraints');\nd.constraints.forEach(c => L.push(`- ${c.text} (${flag(c)}) \"${cell(c.source_quote)}\"`));\nL.push('', '## 7. Risks');\nd.risks.forEach(r => L.push(`- [${r.impact}] ${r.description} (${flag(r)}) \"${cell(r.source_quote)}\"`));\nL.push('', '## 8. Open questions');\nd.open_questions.forEach(q => L.push(`- ${q.question} (suggested owner: ${q.suggested_owner})`));\n\n// Jira payloads\nconst reqById = Object.fromEntries(d.requirements.map(r => [r.id, r]));\nconst stories = d.user_stories.map(s => {\n  const linked = (s.requirement_ids ?? []).map(id => reqById[id]).filter(Boolean);\n  const review = linked.some(r => r.needs_review);\n  const ac = s.acceptance_criteria.map((c, i) => `${i + 1}. Given ${c.given}, when ${c.when}, then ${c.then}`).join('\\n');\n  const desc = [\n    `As a ${s.as_a}, I want ${s.i_want}, so that ${s.so_that}.`,\n    '',\n    'Acceptance criteria:',\n    ac,\n    '',\n    'Linked requirements: ' + (linked.map(r => `${r.id} (${r.priority})`).join(', ') || 'none'),\n    ...linked.slice(0, 2).map(r => `Source quote (${r.id}): \"${r.source_quote}\"`),\n    review ? '\\nFlag: needs BA review (low confidence or unverified quote).' : ''\n  ].join('\\n');\n  return {\n    id: s.id,\n    summary: `${s.id}: ${s.title}`.slice(0, 250),\n    description: desc,\n    labels: review ? ['ai-generated', 'needs-review'] : ['ai-generated'],\n    needs_review: review\n  };\n});\n\nconst epic = {\n  summary: `${j.project}: requirements (${j.meeting_date})`,\n  description: `Auto-generated from the meeting on ${j.meeting_date}.\\n\\n${d.meeting_summary}\\n\\n` +\n    `Requirements: ${j.stats.requirements}. Stories: ${j.stats.stories}. Risks: ${j.stats.risks}. ` +\n    `Open questions: ${j.stats.open_questions}. Items needing review: ${j.stats.flagged}.\\n\\nFull BRD attached.`\n};\n\nconst fileName = `BRD_${String(j.project).replace(/[^a-z0-9]+/gi, '_')}_${j.meeting_date}.md`;\nconst bin = await this.helpers.prepareBinaryData(Buffer.from(L.join('\\n'), 'utf8'), fileName, 'text/markdown');\n\nreturn [{\n  json: {\n    project: j.project, meeting_date: j.meeting_date, jira_key: j.jira_key,\n    started_at: j.started_at, epic, stories, stats: j.stats, usage: j.usage, model: j.model, file_name: fileName\n  },\n  binary: { data: bin }\n}];"
+      },
+      "id": "d15cd8db-5650-470a-ad26-c849852e3bd7",
+      "name": "Build BRD",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1328,
+        -192
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://------.atlassian.net/rest/api/2/issue",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "jiraSoftwareCloudApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ fields: { project: { key: $json.jira_key }, issuetype: { name: 'Epic' }, summary: $json.epic.summary, description: $json.epic.description } }) }}",
+        "options": {}
+      },
+      "id": "e2cccd56-d0f5-40bd-9702-06fb3b460951",
+      "name": "Create Epic",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1584,
+        -192
+      ],
+      "credentials": {
+        "jiraSoftwareCloudApi": {
+          "id": "m3taBSZDxCbA6rKR",
+          "name": "Jira SW Cloud account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const epicKey = $json.key;\nconst b = $('Build BRD').first().json;\n\nconst issueUpdates = b.stories.map(s => ({\n  fields: {\n    project: { key: b.jira_key },\n    issuetype: { name: 'Task' },\n    parent: { key: epicKey },\n    summary: s.summary,\n    description: s.description,\n    labels: s.labels\n  }\n}));\n\nreturn [{ json: { epic_key: epicKey, project_key: b.jira_key, body: { issueUpdates } } }];"
+      },
+      "id": "eeaf72aa-d49f-4177-91ac-796500b4d1c4",
+      "name": "Prepare stories",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1808,
+        -192
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://-----.atlassian.net/rest/api/2/issue/bulk",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "jiraSoftwareCloudApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {}
+      },
+      "id": "51598285-a462-462d-b96e-b410861ee4e6",
+      "name": "Create stories",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2032,
+        -192
+      ],
+      "credentials": {
+        "jiraSoftwareCloudApi": {
+          "id": "m3taBSZDxCbA6rKR",
+          "name": "Jira SW Cloud account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const res = $input.first().json;\nconst epicKey = $('Prepare stories').first().json.epic_key;\nconst bin = $('Build BRD').first().binary;\n\nif ((res.errors ?? []).length) {\n  throw new Error('Jira rejected some stories: ' + JSON.stringify(res.errors).slice(0, 500));\n}\n\nreturn [{\n  json: { epic_key: epicKey, stories_created: (res.issues ?? []).length },\n  binary: { data: bin.data }\n}];"
+      },
+      "id": "0fe55381-04e2-481c-a1ec-79e150fe963f",
+      "name": "Prepare attachment",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2256,
+        -192
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://-----.atlassian.net/rest/api/2/issue/{{ $json.epic_key }}/attachments",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "jiraSoftwareCloudApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Atlassian-Token",
+              "value": "no-check"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "multipart-form-data",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "parameterType": "formBinaryData",
+              "name": "file",
+              "inputDataFieldName": "data"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "fc51c9cd-1496-4a45-a783-0153cd1a6a72",
+      "name": "Attach BRD",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2480,
+        -192
+      ],
+      "credentials": {
+        "jiraSoftwareCloudApi": {
+          "id": "m3taBSZDxCbA6rKR",
+          "name": "Jira SW Cloud account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "errorMessage": "={{ $json.error_text }}"
+      },
+      "id": "12750862-d10b-4ce2-a584-134d3212061c",
+      "name": "Stop and Error",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        448,
+        96
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googlePalmApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "c33b27c0-8808-421c-9e15-33fa095c1b5e",
+      "name": "Gemini call",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        672,
+        -96
+      ],
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "googlePalmApi": {
+          "id": "E0S6sMPkmt6JxvAR",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.7-flash-:generateContent",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googlePalmApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{{ JSON.stringify($('Build prompt').first().json.body) }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "b6087d76-d93c-434f-a44f-4659681fb0c9",
+      "name": "Gemini fallback",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        672,
+        -384
+      ],
+      "retryOnFail": false,
+      "maxTries": 5,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "googlePalmApi": {
+          "id": "E0S6sMPkmt6JxvAR",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "ab125300-c437-4405-843f-a13e918da177",
+              "leftValue": "={{$json['Transcript'].length()}}",
+              "rightValue": 300,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            },
+            {
+              "id": "2d6339df-acd4-419b-a4d7-82494ffe8e0c",
+              "leftValue": "={{ $json['Transcript'].length }}",
+              "rightValue": 60000,
+              "operator": {
+                "type": "number",
+                "operation": "lte"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "da152bd0-fab4-419d-b640-1a5b7e3bdcc0",
+      "name": "Validate",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        224,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "formTitle": "Meeting Transcript to BRD",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Project name"
+            },
+            {
+              "fieldLabel": "Meeting date",
+              "fieldType": "date"
+            },
+            {
+              "fieldLabel": "Jira project key"
+            },
+            {
+              "fieldLabel": "Transcript",
+              "fieldType": "textarea"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "1d133dee-bd7e-457b-90ad-cd4ef4c08949",
+      "name": "Form trigger",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.6,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "61b56750-56b7-40bb-ba8c-44813e9cbaeb"
+    },
+    {
+      "parameters": {
+        "jsCode": "const b = $('Build BRD').first().json;\nconst prep = $('Prepare attachment').first().json;\nconst now = new Date();\nconst site = '-----';\n\nreturn [{ json: {\n  timestamp: now.toISOString(),\n  project: b.project,\n  jira_project_key: b.jira_key,\n  epic_key: prep.epic_key,\n  epic_url: `https://${site}.atlassian.net/browse/${prep.epic_key}`,\n  duration_sec: Math.round((now - new Date(b.started_at)) / 1000),\n  requirements: b.stats.requirements,\n  stories: b.stats.stories,\n  risks: b.stats.risks,\n  open_questions: b.stats.open_questions,\n  flagged: b.stats.flagged,\n  quote_failures: b.stats.quote_failures,\n  unsupported_rate: b.stats.unsupported_rate,\n  tokens: b.usage?.totalTokenCount ?? null,\n  model: b.model ?? null,\n  status: 'success'\n}}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2704,
+        -192
+      ],
+      "id": "dfaefbe3-142d-4ef4-ba3a-53add98dc545",
+      "name": "Summarize run"
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "18m-s4VwciJw9LPfHZbLljT9cTavM30YRQBF5yUcD0R8",
+          "mode": "list",
+          "cachedResultName": "Log run",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/18m-s4VwciJw9LPfHZbLljT9cTavM30YRQBF5yUcD0R8/edit?usp=drivesdk-----"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "BRD Generator Run Log",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/18m-s4VwciJw9LPfHZbLljT9cTavM30YRQBF5yUcD0R8/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "timestamp",
+              "displayName": "timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "project",
+              "displayName": "project",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "jira_project_key",
+              "displayName": "jira_project_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "epic_key",
+              "displayName": "epic_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "epic_url",
+              "displayName": "epic_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "duration_sec",
+              "displayName": "duration_sec",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "requirements",
+              "displayName": "requirements",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "stories",
+              "displayName": "stories",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "risks",
+              "displayName": "risks",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "open_questions",
+              "displayName": "open_questions",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "flagged",
+              "displayName": "flagged",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "quote_failures",
+              "displayName": "quote_failures",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "unsupported_rate",
+              "displayName": "unsupported_rate",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "tokens",
+              "displayName": "tokens",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "model",
+              "displayName": "model",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        3024,
+        -192
+      ],
+      "id": "a4be5699-90f0-4d59-8f4d-c92bfb654b76",
+      "name": "Append row in sheet",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "d2bYFQK6yo0vcUSF",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sendTo": "-----.report@gmail.com",
+        "subject": "=BRD draft ready: {{ $('Summarize run').first().json.project }} ({{ $('Summarize run').first().json.epic_key }})",
+        "message": "=Your BRD draft is ready for review.  Epic: {{ $('Summarize run').first().json.epic_url }} Requirements: {{ $('Summarize run').first().json.requirements }} | Stories: {{ $('Summarize run').first().json.stories }} | Risks: {{ $('Summarize run').first().json.risks }} | Open questions: {{ $('Summarize run').first().json.open_questions }} Needs review: {{ $('Summarize run').first().json.flagged }} (quote failures: {{ $('Summarize run').first().json.quote_failures }}) Generated in {{ $('Summarize run').first().json.duration_sec }} seconds.  Next step: review the stories labelled needs-review in Jira.",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        3248,
+        -192
+      ],
+      "id": "6bde3520-c07d-432c-b703-98f4e01cab2e",
+      "name": "Notify BA",
+      "webhookId": "d33b3dc0-8b12-4f03-b118-e27203a823e1",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "LJWrlxwCA0L1ziEJ",
+          "name": "Gmail account"
+        }
+      }
+    }
+  ],
+  "pinData": {
+    "Gemini call": [
+      {
+        "json": {
+          "candidates": [
+            {
+              "content": {
+                "parts": [
+                  {
+                    "text": "{\"meeting_summary\":\"On 12 November 2026, Brightwave Technologies held a requirements workshop to define scope for a new Leave Management Portal replacing manual email and Excel leave tracking. Stakeholders established core leave application, approval, escalation, payroll CSV export, security, and location-specific holiday calendar needs, alongside a fixed 8 lakh rupee budget, a pre-31 March go-live deadline, open questions on carry-forward policy and performance criteria, and risks around HR policy readiness and January IT availability.\",\"stakeholders\":[{\"name\":\"Priya Nair\",\"role\":\"Business Analyst\",\"concerns\":\"Facilitating the requirements workshop, clarifying undefined criteria such as system speed, and drafting the requirements document for review by Friday.\"},{\"name\":\"Rahul Mehta\",\"role\":\"HR Manager\",\"concerns\":\"Replacing error-prone manual Excel tracking and daily leave balance queries, supporting Bangalore and Pune holiday calendars, meeting the 8 lakh rupee fixed budget and 31 March go-live ahead of the 1 April financial year reset, and awaiting HR head finalization of carry-forward rules.\"},{\"name\":\"Sunita Rao\",\"role\":\"Engineering Manager\",\"concerns\":\"Ensuring managers receive email approval requests and can approve or reject in the portal (ideally via email link), enforcing 3-working-day escalation, achieving fast system performance, and keeping a mobile app out of phase one.\"},{\"name\":\"Amit Verma\",\"role\":\"Payroll Lead\",\"concerns\":\"Receiving a monthly CSV export of all approved and unpaid leave by the 25th of each month, ensuring accurate loss-of-pay calculations to avoid salary errors, and mitigating the risk of wrong day-one balances from unclear carry-forward rules.\"},{\"name\":\"Neha Kapoor\",\"role\":\"IT Security\",\"concerns\":\"Enforcing Azure AD single sign-on with no separate passwords, maintaining a 2-year audit log of approvals and rejections, keeping all data in the India region, and managing the risk of limited IT team availability in January for SSO integration.\"}],\"requirements\":[{\"id\":\"R-001\",\"type\":\"functional\",\"title\":\"Online Leave Application\",\"description\":\"Employees must be able to apply online for casual, sick, and earned leave.\",\"priority\":\"must\",\"confidence\":\"high\",\"source_quote\":\"Employees must be able to apply for casual, sick and earned leave online.\"},{\"id\":\"R-002\",\"type\":\"functional\",\"title\":\"Pre-Application Leave Balance Visibility\",\"description\":\"Employees must be able to view their current leave balance before submitting a leave application.\",\"priority\":\"must\",\"confidence\":\"high\",\"source_quote\":\"They must see their leave balance before they apply.\"},{\"id\":\"R-003\",\"type\":\"functional\",\"title\":\"Manager Email Notification and Portal Approval\",\"description\":\"Managers must receive an email notification for leave approval requests and be able to approve or reject requests within the portal.\",\"priority\":\"must\",\"confidence\":\"high\",\"source_quote\":\"Managers must receive an approval request by email and be able to approve or reject it from the portal.\"},{\"id\":\"R-004\",\"type\":\"functional\",\""
+                  },
+                  {
+                    "text": "title\":\"Direct Email-Link Approval or Rejection\",\"description\":\"Managers could approve or reject leave requests directly from a link in the approval notification email.\",\"priority\":\"could\",\"confidence\":\"high\",\"source_quote\":\"It would be great if they could do it directly from the email link.\"},{\"id\":\"R-005\",\"type\":\"functional\",\"title\":\"Three-Working-Day Approval Escalation\",\"description\":\"Leave requests not acted upon within 3 working days must automatically escalate to the next-level manager.\",\"priority\":\"must\",\"confidence\":\"high\",\"source_quote\":\"Approval has to happen within 3 working days, otherwise the request escalates to the next-level manager.\"},{\"id\":\"R-006\",\"type\":\"functional\",\"title\":\"Monthly Payroll CSV Export\",\"description\":\"The system must provide a monthly CSV export of all approved leave, including unpaid leave, by the 25th of each month for payroll.\",\"priority\":\"must\",\"confidence\":\"high\",\"source_quote\":\"Payroll needs a monthly export of all approved leave, including unpaid leave, by the 25th of each month. It has to be a CSV file.\"},{\"id\":\"R-007\",\"type\":\"functional\",\"title\":\"Accurate Loss-of-Pay Calculation\",\"description\":\"The system must accurately calculate loss-of-pay to prevent salary errors.\",\"priority\":\"must\",\"confidence\":\"high\",\"source_quote\":\"The loss-of-pay calculation must be correct, otherwise we get salary errors and angry employees.\"},{\"id\":\"R-008\",\"type\":\"non_functional\",\"title\":\"Azure AD Single Sign-On\",\"description\":\"User authentication must use the company single sign-on through Azure AD with no separate passwords.\",\"priority\":\"must\",\"confidence\":\"high\",\"source_quote\":\"On security, login must use our company single sign-on through Azure AD. No separate passwords.\"},{\"id\":\"R-009\",\"type\":\"non_functional\",\"title\":\"Two-Year Approval Audit Log\",\"description\":\"The system must maintain an audit log of every leave approval and rejection for 2 years.\",\"priority\":\"must\",\"confidence\":\"high\",\"source_quote\":\"We also need an audit log of every approval and rejection, kept for 2 years.\"},{\"id\":\"R-010\",\"type\":\"non_functional\",\"title\":\"India Region Data Residency\",\"description\":\"All portal data must reside within the India region in accordance with company policy.\",\"priority\":\"must\",\"confidence\":\"high\",\"source_quote\":\"Company policy says all data must stay in the India region.\"},{\"id\":\"R-011\",\"type\":\"functional\",\"title\":\"Location-Configurable Holiday Calendar\",\"description\":\"The holiday calendar should be configurable per office location, supporting Bangalore and Pune offices.\",\"priority\":\"should\",\"confidence\":\"high\",\"source_quote\":\"The holiday calendar should be configurable per location. We have Bangalore and Pune offices.\"},{\"id\":\"R-012\",\"type\":\"functional\",\"title\":\"Team Leave Calendar\",\"description\":\"A team calendar showing which team members are on leave is a nice-to-have feature not critical for the first release.\",\"priority\":\"could\",\"confidence\":\"high\",\"source_quote\":\"It would be nice to have a team calendar that shows who is on leave, but that is not critical for the first release.\"},{\"id\":\"R-013\",\"type\":\"functional\",\"title\":\"Mobile Application\",\"description\":\"A mobile application for leave management is explicitly excluded from phase one and deferred for possible later delivery.\",\"priority\":\"wont\",\"confidence\":\"high\",\"source_quote\":\"Maybe we build a mobile app later, but not in phase one.\"},{\"id\":\"R-014\",\"type\":\"non_functional\",\"title\":\"System Performance and Responsiveness\",\"description\":\"The system should feel fast so users are not waiting around, though specific performance thresholds were parked and remain undefined.\",\"priority\":\"should\",\"confidence\":\"low\",\"source_quote\":\"I think the system should be fast. I do not want people waiting around.\"}],\"user_stories\":[{\"id\":\"US-001\",\"title\":\"View Leave Balances and Apply for Leave Online\",\"as_a\":\"Employee\",\"i_want\":\"to see my current leave balances and apply online for casual, sick, or earned leave\",\"so_that\":\"I do not have to email my manager or ask HR for my balance\",\"requirement_ids\":[\"R-001\",\"R-002\"],\"acceptance_criteria\":[{\"given\":\"an employee is signed into the portal via Azure AD\",\"when\":\"the employee opens the leave application page\",\"then\":\"the employee sees their current casual, sick, and earned leave balances before submitting a request\"},{\"given\":\"an employee is on the leave application page\",\"when\":\"the employee selects casual, sick, or earned leave, enters valid dates, and submits\",\"then\":\"the leave request is recorded in the portal and routed for manager approval\"}]},{\"id\":\"US-002\",\"title\":\"Receive Approval Email and Act on Leave Requests\",\"as_a\":\"Manager\",\"i_want\":\"to receive an email when a direct report requests leave and approve or reject it in the portal or via the email link\",\"so_that\":\"leave decisions are handled promptly without manual spreadsheet updates\",\"requirement_ids\":[\"R-003\",\"R-004\"],\"acceptance_criteria\":[{\"given\":\"an employee submits a leave request\",\"when\":\"the request is saved in the portal\",\"then\":\"the employee's manager receives an approval request notification by email\"},{\"given\":\"a manager opens the approval request in the portal or clicks the email action link\",\"when\":\"the manager chooses to approve or reject the request\",\"then\":\"the request status updates, the employee's balance updates if approved, and the decision is recorded in the audit log\"}]},{\"id\":\"US-003\",\"title\":\"Escalate Unactioned Leave Requests After Three Working Days\",\"as_a\":\"Manager\",\"i_want\":\"pending leave requests to automatically escalate to the next-level manager if not acted on within 3 working days\",\"so_that\":\"employee leave requests are not stalled indefinitely\",\"requirement_ids\":[\"R-005\"],\"acceptance_criteria\":[{\"given\":\"a leave request has been pending with the primary manager for 3 working days\",\"when\":\"the 3-working-day threshold elapses without approval or rejection\",\"then\":\"the system automatically escalates the request to the next-level manager\"},{\"given\":\"a leave request is approved or rejected within 3 working days\",\"when\":\"the 3-working-day mark passes\",\"then\":\"the system does not escalate the request\"}]},{\"id\":\"US-004\",\"title\":\"Generate Monthly Payroll CSV Export with Accurate Loss-of-Pay\",\"as_a\":\"Payroll Lead\",\"i_want\":\"to export a monthly CSV file of all approved leave including unpaid leave by the 25th of each month with accurate loss-of-pay calculations\",\"so_that\":\"employee salaries are processed accurately without payroll errors\",\"requirement_ids\":[\"R-006\",\"R-007\"],\"acceptance_criteria\":[{\"given\":\"approved paid and unpaid leave records exist for the payroll period\",\"when\":\"the Payroll Lead generates or retrieves the export by the 25th of the month\",\"then\":\"the system produces a downloadable CSV file containing all approved leave including unpaid leave\"},{\"given\":\"an employee has unpaid leave or loss-of-pay days during the period\",\"when\":\"the system computes loss-of-pay for payroll reporting\",\"then\":\"the calculated loss-of-pay amounts reflect the approved unpaid leave accurately without discrepancy\"}]},{\"id\":\"US-005\",\"title\":\"Configure Location-Specific Holiday Calendars\",\"as_a\":\"HR Manager\",\"i_want\":\"to configure separate holiday calendars for Bangalore and Pune offices\",\"so_that\":\"leave duration and holiday rules match each employee's office location\",\"requirement_ids\":[\"R-011\"],\"acceptance_criteria\":[{\"given\":\"an HR Manager accesses holiday calendar administration\",\"when\":\"the HR Manager configures holidays for the Bangalore or Pune office\",\"then\":\"the portal saves distinct holiday dates per office location\"},{\"given\":\"an employee assigned"
+                  },
+                  {
+                    "text": " to either Bangalore or Pune views or applies for leave\",\"when\":\"the requested dates overlap with a configured holiday for their location\",\"then\":\"the portal applies that office's configured holiday calendar\"}]},{\"id\":\"US-006\",\"title\":\"View Team Leave Calendar\",\"as_a\":\"Employee or Manager\",\"i_want\":\"to view a team calendar showing who is on leave\",\"so_that\":\"team members have visibility into upcoming absences\",\"requirement_ids\":[\"R-012\"],\"acceptance_criteria\":[{\"given\":\"team members have approved leave on upcoming dates\",\"when\":\"a user opens the team calendar view\",\"then\":\"the calendar displays which team members are on leave on those dates\"},{\"given\":\"no team members have approved leave on a selected date range\",\"when\":\"a user views the team calendar\",\"then\":\"the calendar shows no absences for those dates\"}]},{\"id\":\"US-007\",\"title\":\"Mobile App Access Excluded from Phase One\",\"as_a\":\"Employee or Manager\",\"i_want\":\"mobile app functionality to be deferred beyond phase one\",\"so_that\":\"the initial release stays focused on the web portal within budget and timeline constraints\",\"requirement_ids\":[\"R-013\"],\"acceptance_criteria\":[{\"given\":\"the phase one scope of the Leave Management Portal\",\"when\":\"the system is delivered for the pre-31 March go-live\",\"then\":\"a native or dedicated mobile application is not included in phase one deliverables\"},{\"given\":\"phase one stakeholders review future roadmap items\",\"when\":\"mobile access is considered after phase one\",\"then\":\"it is tracked as a candidate for a later phase rather than phase one\"}]}],\"assumptions\":[{\"text\":\"All 600 employees already have Azure AD accounts.\",\"source_quote\":\"I am assuming all 600 employees already have Azure AD accounts.\"}],\"constraints\":[{\"text\":\"The project budget is fixed at 8 lakh rupees.\",\"source_quote\":\"The budget is fixed at 8 lakh rupees.\"},{\"text\":\"The portal must go live before 31 March ahead of the 1 April financial year leave balance reset.\",\"source_quote\":\"We need to go live before 31 March, because leave balances reset on 1 April with the new financial year.\"},{\"text\":\"All portal data must remain in the India region per company policy.\",\"source_quote\":\"Company policy says all data must stay in the India region.\"},{\"text\":\"Authentication must use company single sign-on via Azure AD with no separate passwords.\",\"source_quote\":\"On security, login must use our company single sign-on through Azure AD. No separate passwords.\"},{\"text\":\"A mobile app is out of scope for phase one.\",\"source_quote\":\"Maybe we build a mobile app later, but not in phase one.\"}],\"risks\":[{\"description\":\"Leave balances could be wrong from day one if revised HR carry-forward rules for unused leave are not finalized in time.\",\"impact\":\"high\",\"source_quote\":\"If the carry-forward rules for unused leave are not clear, the balances will be wrong from day one.\"},{\"description\":\"Azure AD single sign-on integration could be delayed because it depends on the IT team, which has limited availability in January.\",\"impact\":\"high\",\"source_quote\":\"The single sign-on integration depends on my IT team, and they have limited availability in January.\"}],\"open_questions\":[{\"question\":\"What are the finalized HR carry-forward rules for unused leave ahead of the 1 April reset?\",\"suggested_owner\":\"HR Head (via Rahul Mehta)\"},{\"question\":\"What are the measurable performance criteria and response time targets for 'fast' system performance?\",\"suggested_owner\":\"Sunita Rao\"},{\"question\":\"How is unpaid leave applied for or triggered, and what exact business rules govern loss-of-pay calculations?\",\"suggested_owner\":\"Amit Verma and Rahul Mehta\"},{\"question\":\"What is the exact format, schema, and delivery mechanism (automated vs. on-demand) for the monthly payroll CSV export by the 25th?\",\"suggested_owner\":\"Amit Verma\"},{\"question\":\"How is the next-level manager determined for 3-working-day escalation, and what happens if the escalated manager also does not respond?\",\"suggested_owner\":\"Sunita Rao and Rahul Mehta\"},{\"question\":\"How will January IT team availability constraints be mitigated so Azure AD SSO integration completes before the 31 March go-live?\",\"suggested_owner\":\"Neha Kapoor and Priya Nair\"},{\"question\":\"Should nice-to-have features (direct email-link approval and team leave calendar) be included in phase one or deferred given the 8 lakh rupee budget and 31 March deadline?\",\"suggested_owner\":\"Priya Nair and Rahul Mehta\"}]}",
+                    "thoughtSignature": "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"
+                  }
+                ],
+                "role": "model"
+              },
+              "finishReason": "STOP",
+              "index": 0
+            }
+          ],
+          "usageMetadata": {
+            "promptTokenCount": 2195,
+            "candidatesTokenCount": 3245,
+            "totalTokenCount": 9430,
+            "promptTokensDetails": [
+              {
+                "modality": "TEXT",
+                "tokenCount": 2195
+              }
+            ],
+            "candidatesTokensDetails": [
+              {
+                "modality": "TEXT",
+                "tokenCount": 3245
+              }
+            ],
+            "thoughtsTokenCount": 3990,
+            "serviceTier": "standard"
+          },
+          "modelVersion": "gemini-4-hydrogen",
+          "responseId": "WI8Na-ujMtmivdIPvLjAsAw"
+        },
+        "pairedItem": {
+          "item": 0
+        }
+      }
+    ]
+  },
+  "connections": {
+    "Build prompt": {
+      "main": [
+        [
+          {
+            "node": "Gemini call",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check output": {
+      "main": [
+        [
+          {
+            "node": "Route result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route result": {
+      "main": [
+        [
+          {
+            "node": "Build BRD",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build prompt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Stop and Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build BRD": {
+      "main": [
+        [
+          {
+            "node": "Create Epic",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Epic": {
+      "main": [
+        [
+          {
+            "node": "Prepare stories",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare stories": {
+      "main": [
+        [
+          {
+            "node": "Create stories",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create stories": {
+      "main": [
+        [
+          {
+            "node": "Prepare attachment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare attachment": {
+      "main": [
+        [
+          {
+            "node": "Attach BRD",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini call": {
+      "main": [
+        [
+          {
+            "node": "Check output",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Gemini fallback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini fallback": {
+      "main": [
+        [
+          {
+            "node": "Check output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate": {
+      "main": [
+        [
+          {
+            "node": "Build prompt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Stop and Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Form trigger": {
+      "main": [
+        [
+          {
+            "node": "Validate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach BRD": {
+      "main": [
+        [
+          {
+            "node": "Summarize run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarize run": {
+      "main": [
+        [
+          {
+            "node": "Append row in sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append row in sheet": {
+      "main": [
+        [
+          {
+            "node": "Notify BA",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v0",
+    "binaryMode": "separate",
+    "timeSavedMode": "fixed",
+    "errorWorkflow": "ufODYGH79bspqGwO",
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false
+  },
+  "versionId": "04bbfc14-6c74-4db7-9d06-b5350674f7d4",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "dd8e470de1eb582d45013054479688ee425ff7e2becaa8d3cffe37a6d4cf5aa0"
+  },
+  "nodeGroups": [],
+  "id": "9lLkMHNVbl0uaGog",
+  "tags": []
+}
