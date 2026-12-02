@@ -1,0 +1,36 @@
+PROJECT: Leave Management Portal
+MEETING: Requirements workshop, Brightwave Technologies (fictional company and people)
+DATE: 12 November 2026
+ATTENDEES: Priya Nair (Business Analyst), Rahul Mehta (HR Manager), Sunita Rao (Engineering Manager), Amit Verma (Payroll Lead), Neha Kapoor (IT Security)
+
+Priya: Thanks everyone. The goal today is to replace our email and spreadsheet leave tracking with one portal. Rahul, can you start with how it works today?
+
+Rahul: Today employees email their manager and I update an Excel sheet by hand. It is error-prone and I get balance queries every day. Employees must be able to apply for casual, sick and earned leave online. They must see their leave balance before they apply.
+
+Sunita: Managers must receive an approval request by email and be able to approve or reject it from the portal. It would be great if they could do it directly from the email link. Approval has to happen within 3 working days, otherwise the request escalates to the next-level manager.
+
+Amit: Payroll needs a monthly export of all approved leave, including unpaid leave, by the 25th of each month. It has to be a CSV file. The loss-of-pay calculation must be correct, otherwise we get salary errors and angry employees.
+
+Neha: On security, login must use our company single sign-on through Azure AD. No separate passwords. We also need an audit log of every approval and rejection, kept for 2 years. Company policy says all data must stay in the India region.
+
+Rahul: The holiday calendar should be configurable per location. We have Bangalore and Pune offices. It would be nice to have a team calendar that shows who is on leave, but that is not critical for the first release.
+
+Sunita: Maybe we build a mobile app later, but not in phase one.
+
+Priya: What about budget and timeline?
+
+Rahul: The budget is fixed at 8 lakh rupees. We need to go live before 31 March, because leave balances reset on 1 April with the new financial year. I am assuming all 600 employees already have Azure AD accounts.
+
+Sunita: I think the system should be fast. I do not want people waiting around.
+
+Priya: Can we define fast?
+
+Sunita: Let us park that for now.
+
+Amit: One risk from my side. If the carry-forward rules for unused leave are not clear, the balances will be wrong from day one.
+
+Rahul: Right, HR policy on carry-forward is being revised and we do not have the final rules yet. The HR head owns that decision.
+
+Neha: Another risk. The single sign-on integration depends on my IT team, and they have limited availability in January.
+
+Priya: Thanks, all. I will draft the requirements and share them by Friday for review.
