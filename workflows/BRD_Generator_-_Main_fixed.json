@@ -1,0 +1,1541 @@
+{
+  "name": "BRD Generator - Main",
+  "nodes": [
+    {
+      "parameters": {
+        "jsCode": "const f = $input.first().json;\n\n// Works for the first pass (form fields) and for retry loops later\nconst transcript = f.transcript ?? f['Transcript'];\nconst project = f.project ?? f['Project name'];\nconst meetingDate = f.meeting_date ?? f['Meeting date'];\nconst jiraKey = String(f.jira_key ?? f['Jira project key'] ?? '').trim().toUpperCase();\nif (!/^[A-Z][A-Z0-9_]+$/.test(jiraKey)) {\n  throw new Error('Invalid Jira project key \"' + jiraKey + '\". Use the short letter code of the project, e.g. LMP, not a number.');\n}\nconst retryCount = f.retry_count ?? 0;\nconst previousError = f.previous_error ?? '';\n\nconst SYSTEM = `You are a senior business analyst. Convert the meeting transcript into structured requirements documentation.\n\nRULES\n1. Use ONLY information stated in the transcript. Never invent stakeholders, requirements, numbers, or dates.\n2. Every requirement, assumption, constraint, and risk MUST include \"source_quote\": an exact, verbatim excerpt (max 200 characters) copied from the transcript. Do not paraphrase the quote.\n3. If something is implied but not clearly stated, still include it but set \"confidence\" to \"low\".\n4. Priority (MoSCoW): \"must\" for words like required, critical, mandatory; \"should\" for important or expected; \"could\" for nice-to-have; \"wont\" for explicitly excluded. If no priority is stated, use \"should\" with confidence \"low\".\n5. Write one or more user stories per functional requirement, each with at least 2 acceptance criteria in Given/When/Then form, and list the requirement IDs it covers.\n6. Put unanswered questions in \"open_questions\" instead of guessing.\n7. Use IDs R-001, R-002... for requirements and US-001, US-002... for stories.\n8. Return valid JSON matching the schema. No markdown, no commentary.`;\n\nconst S = { type: 'STRING' };\nconst en = (...v) => ({ type: 'STRING', enum: v });\nconst arr = (items) => ({ type: 'ARRAY', items });\nconst obj = (props) => ({ type: 'OBJECT', properties: props, required: Object.keys(props) });\n\nconst schema = obj({\n  meeting_summary: S,\n  stakeholders: arr(obj({ name: S, role: S, concerns: S })),\n  requirements: arr(obj({\n    id: S, type: en('functional', 'non_functional'), title: S, description: S,\n    priority: en('must', 'should', 'could', 'wont'),\n    confidence: en('high', 'medium', 'low'), source_quote: S\n  })),\n  user_stories: arr(obj({\n    id: S, title: S, as_a: S, i_want: S, so_that: S,\n    requirement_ids: arr(S),\n    acceptance_criteria: arr(obj({ given: S, when: S, then: S }))\n  })),\n  assumptions: arr(obj({ text: S, source_quote: S })),\n  constraints: arr(obj({ text: S, source_quote: S })),\n  risks: arr(obj({ description: S, impact: en('high', 'medium', 'low'), source_quote: S })),\n  open_questions: arr(obj({ question: S, suggested_owner: S }))\n});\n\n// Convert Gemini uppercase schema types to standard JSON Schema for NVIDIA NIM\nconst toStandardSchema = (node) => {\n  const out = { ...node, type: node.type.toLowerCase() };\n  if (out.type === 'object' && node.properties) {\n    out.properties = Object.fromEntries(\n      Object.entries(node.properties).map(([k, v]) => [k, toStandardSchema(v)])\n    );\n    out.additionalProperties = false;\n  }\n  if (out.type === 'array' && node.items) {\n    out.items = toStandardSchema(node.items);\n  }\n  return out;\n};\nconst nvidiaSchema = toStandardSchema(schema);\n\nlet userText = `Project: ${project}\\nMeeting date: ${meetingDate}\\n\\nTRANSCRIPT:\\n${transcript}`;\nif (previousError) {\n  userText += `\\n\\nYour previous output was rejected for this reason: ${previousError}\\nFix it and return corrected JSON.`;\n}\n\nreturn [{\n  json: {\n    project, meeting_date: meetingDate, jira_key: jiraKey, transcript,\n    retry_count: retryCount, previous_error: previousError,\n    started_at: f.started_at ?? new Date().toISOString(),\n    // Primary: Gemini API payload\n    body: {\n      systemInstruction: { parts: [{ text: SYSTEM }] },\n      contents: [{ role: 'user', parts: [{ text: userText }] }],\n      generationConfig: {\n        temperature: 0.2,\n        responseMimeType: 'application/json',\n        responseSchema: schema\n      }\n    },\n    // Fallback: NVIDIA NIM OpenAI-compatible payload\n    nvidia_body: {\n      model: 'nvidia/nemotron-3.5-lightning-30b-a3b',\n      temperature: 0.2,\n      max_tokens: 8192,\n      stream: false,\n      chat_template_kwargs: { enable_thinking: false },\n      guided_json: nvidiaSchema,\n      messages: [\n        {\n          role: 'system',\n          content: `${SYSTEM}\\n\\nReturn ONLY a raw JSON object matching this exact schema:\\n${JSON.stringify(nvidiaSchema)}`\n        },\n        { role: 'user', content: userText }\n      ]\n    }\n  }\n}];"
+      },
+      "id": "b84399a2-a79f-422b-b558-95373e2044c0",
+      "name": "Build prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        -96
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $('Build prompt').first().json;\nconst resp = $input.first().json;\n\nconst norm = (s) => String(s ?? '')\n  .toLowerCase()\n  .replace(/[\\u2018\\u2019]/g, \"'\")\n  .replace(/[\\u201C\\u201D]/g, '\"')\n  .replace(/\\s+/g, ' ')\n  .trim();\nconst cleanQuote = (q) => norm(q).replace(/^(\\.\\.\\.|…)+|(\\.\\.\\.|…)+$/g, '').trim();\nconst transcriptNorm = norm(ctx.transcript);\n\nconst errors = [];\nlet data = null;\n\n// 1) Parse (supports both Gemini `candidates` and NVIDIA/OpenAI `choices`)\ntry {\n  let rawText = '';\n  if (Array.isArray(resp.candidates)) {\n    const parts = resp.candidates?.[0]?.content?.parts ?? [];\n    rawText = parts.filter(p => p.text && !p.thought).map(p => p.text).join('');\n  } else if (Array.isArray(resp.choices)) {\n    rawText = resp.choices?.[0]?.message?.content ?? '';\n  }\n\n  const text = rawText\n    .replace(/^```(?:json)?\\s*/i, '')\n    .replace(/\\s*```$/g, '')\n    .trim();\n\n  if (!text) {\n    const finishReason =\n      resp.choices?.[0]?.finish_reason ??\n      resp.candidates?.[0]?.finishReason ??\n      'unknown';\n    throw new Error(`Empty model output (finish_reason=${finishReason})`);\n  }\n\n  data = JSON.parse(text);\n} catch (e) {\n  errors.push('Output was not valid JSON: ' + String(e.message).slice(0, 150));\n}\n\nconst stats = {};\n\nif (data) {\n  // 2) Structure (enum values are enforced by Gemini's responseSchema / NVIDIA's guided_json)\n  const KEYS = ['stakeholders', 'requirements', 'user_stories', 'assumptions', 'constraints', 'risks', 'open_questions'];\n  for (const k of KEYS) if (!Array.isArray(data[k])) errors.push(`Missing or invalid array: ${k}`);\n\n  if (errors.length === 0) {\n    const reqIds = new Set();\n    for (const r of data.requirements) {\n      if (reqIds.has(r.id)) errors.push(`Duplicate requirement id ${r.id}`);\n      reqIds.add(r.id);\n    }\n    const storyIds = new Set();\n    for (const s of data.user_stories) {\n      if (storyIds.has(s.id)) errors.push(`Duplicate story id ${s.id}`);\n      storyIds.add(s.id);\n      if (!Array.isArray(s.acceptance_criteria) || s.acceptance_criteria.length < 2) {\n        errors.push(`${s.id} has fewer than 2 acceptance criteria`);\n      }\n      for (const rid of (s.requirement_ids ?? [])) {\n        if (!reqIds.has(rid)) errors.push(`${s.id} links to unknown requirement ${rid}`);\n      }\n    }\n  }\n\n  // 3) Trust: verify every source quote against the transcript\n  if (errors.length === 0) {\n    const check = (item) => {\n      const q = cleanQuote(item.source_quote);\n      item.quote_verified = q.length >= 8 && transcriptNorm.includes(q);\n      item.needs_review = !item.quote_verified || item.confidence === 'low';\n    };\n    data.requirements.forEach(check);\n    data.assumptions.forEach(check);\n    data.constraints.forEach(check);\n    data.risks.forEach(check);\n\n    const reqs = data.requirements;\n    stats.requirements = reqs.length;\n    stats.stories = data.user_stories.length;\n    stats.risks = data.risks.length;\n    stats.open_questions = data.open_questions.length;\n    stats.quote_failures = reqs.filter(r => !r.quote_verified).length;\n    stats.flagged = reqs.filter(r => r.needs_review).length;\n    stats.unsupported_rate = reqs.length ? +(stats.quote_failures / reqs.length).toFixed(3) : 0;\n  }\n}\n\n// Normalize usage & model across Gemini and NVIDIA NIM\nconst usage = resp.usageMetadata ?? (resp.usage ? {\n  promptTokenCount: resp.usage.prompt_tokens ?? null,\n  candidatesTokenCount: resp.usage.completion_tokens ?? null,\n  totalTokenCount: resp.usage.total_tokens ?? null,\n  ...resp.usage\n} : null);\nconst model = resp.modelVersion ?? resp.model ?? null;\n\nconst valid = errors.length === 0;\nreturn [{\n  json: {\n    project: ctx.project, meeting_date: ctx.meeting_date, jira_key: ctx.jira_key,\n    transcript: ctx.transcript, started_at: ctx.started_at,\n    valid, errors, error_text: errors.join('; '),\n    retry_count: valid ? ctx.retry_count : ctx.retry_count + 1,\n    previous_error: valid ? '' : errors.join('; ').slice(0, 500),\n    data, stats,\n    usage, model\n  }\n}];"
+      },
+      "id": "cd821954-7422-41cf-b0c8-f5af60b6c266",
+      "name": "Check output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1584,
+        -176
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "id": "baa5b262-237c-445e-bf55-7a60521d580b",
+                    "leftValue": "={{ $json.valid }}",
+                    "rightValue": "",
+                    "operator": {
+                      "type": "boolean",
+                      "operation": "true",
+                      "singleValue": true
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "id": "5f3a53ba-942e-41c1-bb92-4be463884d07",
+                    "leftValue": "={{ !$json.valid && $json.retry_count <= 2 }}",
+                    "rightValue": "",
+                    "operator": {
+                      "type": "boolean",
+                      "operation": "true",
+                      "singleValue": true
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "5e1eaa4f-0378-4b56-85d7-b7bc950771a7",
+      "name": "Route result",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.5,
+      "position": [
+        1776,
+        -96
+      ],
+      "notesInFlow": true,
+      "retryOnFail": true,
+      "maxTries": 2
+    },
+    {
+      "parameters": {
+        "jsCode": "const j = $json;\nconst d = j.data;\nconst cell = (s) => String(s ?? '').replace(/\\|/g, '\\\\|').replace(/\\s*\\n\\s*/g, ' ');\nconst flag = (x) => (x.needs_review ? 'REVIEW' : 'ok');\nconst L = [];\n\nL.push(`# Business Requirements Document: ${j.project}`);\nL.push(`_Source meeting: ${j.meeting_date}. Draft generated by n8n + Gemini for BA review. Items marked REVIEW had a low confidence score or a source quote that could not be verified in the transcript._`, '');\n\nL.push('## 1. Meeting summary', d.meeting_summary, '');\n\nL.push('## 2. Stakeholders', '| Name | Role | Concerns |', '|---|---|---|');\nd.stakeholders.forEach(s => L.push(`| ${cell(s.name)} | ${cell(s.role)} | ${cell(s.concerns)} |`));\nL.push('');\n\nL.push('## 3. Requirements', '| ID | Type | Priority | Requirement | Review | Source quote |', '|---|---|---|---|---|---|');\nd.requirements.forEach(r => L.push(`| ${r.id} | ${r.type} | ${r.priority} | **${cell(r.title)}**: ${cell(r.description)} | ${flag(r)} | \"${cell(r.source_quote)}\" |`));\nL.push('');\n\nL.push('## 4. User stories');\nd.user_stories.forEach(s => {\n  L.push(`### ${s.id}: ${s.title}`);\n  L.push(`As a ${s.as_a}, I want ${s.i_want}, so that ${s.so_that}.`);\n  L.push(`Linked requirements: ${(s.requirement_ids ?? []).join(', ')}`, '', 'Acceptance criteria:');\n  s.acceptance_criteria.forEach((c, i) => L.push(`${i + 1}. Given ${c.given}, when ${c.when}, then ${c.then}`));\n  L.push('');\n});\n\nL.push('## 5. Assumptions');\nd.assumptions.forEach(a => L.push(`- ${a.text} (${flag(a)}) \"${cell(a.source_quote)}\"`));\nL.push('', '## 6. Constraints');\nd.constraints.forEach(c => L.push(`- ${c.text} (${flag(c)}) \"${cell(c.source_quote)}\"`));\nL.push('', '## 7. Risks');\nd.risks.forEach(r => L.push(`- [${r.impact}] ${r.description} (${flag(r)}) \"${cell(r.source_quote)}\"`));\nL.push('', '## 8. Open questions');\nd.open_questions.forEach(q => L.push(`- ${q.question} (suggested owner: ${q.suggested_owner})`));\n\n// Jira payloads\nconst reqById = Object.fromEntries(d.requirements.map(r => [r.id, r]));\nconst stories = d.user_stories.map(s => {\n  const linked = (s.requirement_ids ?? []).map(id => reqById[id]).filter(Boolean);\n  const review = linked.some(r => r.needs_review);\n  const ac = s.acceptance_criteria.map((c, i) => `${i + 1}. Given ${c.given}, when ${c.when}, then ${c.then}`).join('\\n');\n  const desc = [\n    `As a ${s.as_a}, I want ${s.i_want}, so that ${s.so_that}.`,\n    '',\n    'Acceptance criteria:',\n    ac,\n    '',\n    'Linked requirements: ' + (linked.map(r => `${r.id} (${r.priority})`).join(', ') || 'none'),\n    ...linked.slice(0, 2).map(r => `Source quote (${r.id}): \"${r.source_quote}\"`),\n    review ? '\\nFlag: needs BA review (low confidence or unverified quote).' : ''\n  ].join('\\n');\n  return {\n    id: s.id,\n    summary: `${s.id}: ${s.title}`.slice(0, 250),\n    description: desc,\n    labels: review ? ['ai-generated', 'needs-review'] : ['ai-generated'],\n    needs_review: review\n  };\n});\n\nconst epic = {\n  summary: `${j.project}: requirements (${j.meeting_date})`,\n  description: `Auto-generated from the meeting on ${j.meeting_date}.\\n\\n${d.meeting_summary}\\n\\n` +\n    `Requirements: ${j.stats.requirements}. Stories: ${j.stats.stories}. Risks: ${j.stats.risks}. ` +\n    `Open questions: ${j.stats.open_questions}. Items needing review: ${j.stats.flagged}.\\n\\nFull BRD attached.`\n};\n\nconst fileName = `BRD_${String(j.project).replace(/[^a-z0-9]+/gi, '_')}_${j.meeting_date}.md`;\nconst bin = await this.helpers.prepareBinaryData(Buffer.from(L.join('\\n'), 'utf8'), fileName, 'text/markdown');\n\nreturn [{\n  json: {\n    project: j.project, meeting_date: j.meeting_date, jira_key: j.jira_key,\n    started_at: j.started_at, epic, stories, stats: j.stats, usage: j.usage, model: j.model, file_name: fileName\n  },\n  binary: { data: bin }\n}];"
+      },
+      "id": "d15cd8db-5650-470a-ad26-c849852e3bd7",
+      "name": "Build BRD",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2000,
+        -192
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://dhananjayreport.atlassian.net/rest/api/2/issue",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "jiraSoftwareCloudApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ fields: { project: { key: $json.jira_key }, issuetype: { name: 'Epic' }, summary: $json.epic.summary, description: $json.epic.description } }) }}",
+        "options": {}
+      },
+      "id": "e2cccd56-d0f5-40bd-9702-06fb3b460951",
+      "name": "Create Epic",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2256,
+        -192
+      ],
+      "credentials": {
+        "jiraSoftwareCloudApi": {
+          "id": "m3taBSZDxCbA6rKR",
+          "name": "Jira SW Cloud account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const epicKey = $json.key;\nconst b = $('Build BRD').first().json;\n\nconst issueUpdates = b.stories.map(s => ({\n  fields: {\n    project: { key: b.jira_key },\n    issuetype: { name: 'Task' },\n    parent: { key: epicKey },\n    summary: s.summary,\n    description: s.description,\n    labels: s.labels\n  }\n}));\n\nreturn [{ json: { epic_key: epicKey, project_key: b.jira_key, body: { issueUpdates } } }];"
+      },
+      "id": "eeaf72aa-d49f-4177-91ac-796500b4d1c4",
+      "name": "Prepare stories",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2480,
+        -192
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://dhananjayreport.atlassian.net/rest/api/2/issue/bulk",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "jiraSoftwareCloudApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {}
+      },
+      "id": "51598285-a462-462d-b96e-b410861ee4e6",
+      "name": "Create stories",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2704,
+        -192
+      ],
+      "credentials": {
+        "jiraSoftwareCloudApi": {
+          "id": "m3taBSZDxCbA6rKR",
+          "name": "Jira SW Cloud account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const res = $input.first().json;\nconst epicKey = $('Prepare stories').first().json.epic_key;\nconst bin = $('Build BRD').first().binary;\n\nif ((res.errors ?? []).length) {\n  throw new Error('Jira rejected some stories: ' + JSON.stringify(res.errors).slice(0, 500));\n}\n\nreturn [{\n  json: {\n    epic_key: epicKey,\n    stories_created: (res.issues ?? []).length,\n    issue_keys: (res.issues ?? []).map(i => i.key)\n  },\n  binary: { data: bin.data }\n}];"
+      },
+      "id": "0fe55381-04e2-481c-a1ec-79e150fe963f",
+      "name": "Prepare attachment",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2928,
+        -192
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://dhananjayreport.atlassian.net/rest/api/2/issue/{{ $json.epic_key }}/attachments",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "jiraSoftwareCloudApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Atlassian-Token",
+              "value": "no-check"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "multipart-form-data",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "parameterType": "formBinaryData",
+              "name": "file",
+              "inputDataFieldName": "data"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "fc51c9cd-1496-4a45-a783-0153cd1a6a72",
+      "name": "Attach BRD",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        3152,
+        -192
+      ],
+      "credentials": {
+        "jiraSoftwareCloudApi": {
+          "id": "m3taBSZDxCbA6rKR",
+          "name": "Jira SW Cloud account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "errorMessage": "={{ $json.error_text || 'Validation failed: Transcript must be between 300 and 60,000 characters.' }}"
+      },
+      "id": "12750862-d10b-4ce2-a584-134d3212061c",
+      "name": "Stop and Error",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        1120,
+        96
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googlePalmApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "c33b27c0-8808-421c-9e15-33fa095c1b5e",
+      "name": "Gemini call",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1344,
+        -96
+      ],
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "googlePalmApi": {
+          "id": "E0S6sMPkmt6JxvAR",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "ab125300-c437-4405-843f-a13e918da177",
+              "leftValue": "={{ ($json['Transcript'] || '').length }}",
+              "rightValue": 300,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            },
+            {
+              "id": "2d6339df-acd4-419b-a4d7-82494ffe8e0c",
+              "leftValue": "={{ ($json['Transcript'] || '').length }}",
+              "rightValue": 60000,
+              "operator": {
+                "type": "number",
+                "operation": "lte"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "da152bd0-fab4-419d-b640-1a5b7e3bdcc0",
+      "name": "Validate",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        960,
+        32
+      ]
+    },
+    {
+      "parameters": {
+        "formTitle": "Meeting Transcript to BRD",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Project name"
+            },
+            {
+              "fieldLabel": "Meeting date",
+              "fieldType": "date"
+            },
+            {
+              "fieldLabel": "Jira project key"
+            },
+            {
+              "fieldLabel": "Transcript",
+              "fieldType": "textarea"
+            },
+            {
+              "fieldLabel": "PDF_Document",
+              "fieldType": "file",
+              "acceptFileTypes": ".pdf"
+            },
+            {
+              "fieldLabel": "Meeting_Audio",
+              "fieldType": "file",
+              "multipleFiles": false,
+              "acceptFileTypes": ".mp3,.wav,.m4a,.ogg,.webm"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "1d133dee-bd7e-457b-90ad-cd4ef4c08949",
+      "name": "Form trigger",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.6,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "61b56750-56b7-40bb-ba8c-44813e9cbaeb"
+    },
+    {
+      "parameters": {
+        "jsCode": "const b = $('Build BRD').first().json;\nconst prep = $('Prepare attachment').first().json;\nconst check = $('Check output').first().json;\nconst now = new Date();\nconst site = 'dhananjayreport';\nlet inputSources = '';\ntry { inputSources = $('Combine Inputs').first().json.input_sources || ''; } catch (e) {}\n\nreturn [{ json: {\n  run_id: `E${$execution.id}`,\n  timestamp: now.toISOString(),\n  started_at: b.started_at,\n  finished_at: now.toISOString(),\n  project: b.project,\n  meeting_date: b.meeting_date,\n  jira_project_key: b.jira_key,\n  input_sources: inputSources,\n  epic_key: prep.epic_key,\n  epic_url: `https://${site}.atlassian.net/browse/${prep.epic_key}`,\n  story_keys: (prep.issue_keys ?? []).join(', '),\n  duration_sec: Math.round((now - new Date(b.started_at)) / 1000),\n  requirements: b.stats.requirements,\n  stories: b.stats.stories,\n  risks: b.stats.risks,\n  open_questions: b.stats.open_questions,\n  flagged: b.stats.flagged,\n  quote_failures: b.stats.quote_failures,\n  unsupported_rate: b.stats.unsupported_rate,\n  retries: check.retry_count ?? 0,\n  tokens: b.usage?.totalTokenCount ?? null,\n  model: b.model ?? null,\n  status: 'success',\n  error_message: '',\n  failed_node: '',\n  error_description: ''\n}}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3376,
+        -192
+      ],
+      "id": "dfaefbe3-142d-4ef4-ba3a-53add98dc545",
+      "name": "Summarize run"
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "18m-s4VwciJw9LPfHZbLljT9cTavM30YRQBF5yUcD0R8",
+          "mode": "list",
+          "cachedResultName": "Log run",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/18m-s4VwciJw9LPfHZbLljT9cTavM30YRQBF5yUcD0R8/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "BRD Generator Run Log",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/18m-s4VwciJw9LPfHZbLljT9cTavM30YRQBF5yUcD0R8/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "run_id"
+          ],
+          "schema": [
+            {
+              "id": "timestamp",
+              "displayName": "timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "project",
+              "displayName": "project",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "jira_project_key",
+              "displayName": "jira_project_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "epic_key",
+              "displayName": "epic_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "epic_url",
+              "displayName": "epic_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "duration_sec",
+              "displayName": "duration_sec",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "requirements",
+              "displayName": "requirements",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "stories",
+              "displayName": "stories",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "risks",
+              "displayName": "risks",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "open_questions",
+              "displayName": "open_questions",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "flagged",
+              "displayName": "flagged",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "quote_failures",
+              "displayName": "quote_failures",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "unsupported_rate",
+              "displayName": "unsupported_rate",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "tokens",
+              "displayName": "tokens",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "model",
+              "displayName": "model",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "error_message",
+              "displayName": "error_message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "run_id",
+              "displayName": "run_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "execution_url",
+              "displayName": "execution_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "input_sources",
+              "displayName": "input_sources",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "meeting_date",
+              "displayName": "meeting_date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "started_at",
+              "displayName": "started_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "finished_at",
+              "displayName": "finished_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "story_keys",
+              "displayName": "story_keys",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "retries",
+              "displayName": "retries",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "error_description",
+              "displayName": "error_description",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "failed_node",
+              "displayName": "failed_node",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        3648,
+        -192
+      ],
+      "id": "a4be5699-90f0-4d59-8f4d-c92bfb654b76",
+      "name": "Append row in sheet",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "d2bYFQK6yo0vcUSF",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sendTo": "dhananjay.report@gmail.com",
+        "subject": "={{ $json.email_subject }}",
+        "message": "={{ $json.email_html }}",
+        "options": {
+          "appendAttribution": false
+        },
+        "emailType": "html"
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        4192,
+        -192
+      ],
+      "id": "6bde3520-c07d-432c-b703-98f4e01cab2e",
+      "name": "Notify BA",
+      "webhookId": "d33b3dc0-8b12-4f03-b118-e27203a823e1",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "LJWrlxwCA0L1ziEJ",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://integrate.api.nvidia.com/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($('Build prompt').first().json.nvidia_body) }}",
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "id": "b6087d76-d93c-434f-a44f-4659681fb0c9",
+      "name": "Nvidia fallback",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1344,
+        -384
+      ],
+      "retryOnFail": false,
+      "maxTries": 5,
+      "waitBetweenTries": 5000,
+      "notesInFlow": false,
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "Ynjd4AEZVarS09Lg",
+          "name": "Bearer Auth account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "a2bc8ab9-6f02-4d25-ad92-ab1f09837033",
+              "leftValue": "={{ Boolean($binary?.PDF_Document) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        224,
+        0
+      ],
+      "id": "a69626e0-384d-459e-8538-e6cfc35ecfb0",
+      "name": "Has PDF?"
+    },
+    {
+      "parameters": {
+        "operation": "pdf",
+        "binaryPropertyName": "PDF_Document",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1.2,
+      "position": [
+        576,
+        -16
+      ],
+      "id": "e35d1c9f-7449-4a97-a48b-9808ceacd947",
+      "name": "Extract from File"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "7eaa2fcd-b18e-46b7-af2a-a6cad296335a",
+              "leftValue": "={{ Boolean($('Form trigger').first().binary?.Meeting_Audio) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        448,
+        -352
+      ],
+      "id": "986f82f4-2a1c-459e-88a9-fa6257eda666",
+      "name": "Has Audio?"
+    },
+    {
+      "parameters": {
+        "jsCode": "const form = $('Form trigger').first().json;\n\nlet pdfText = '';\ntry {\n  pdfText = $('Extract from File').first().json.text || '';\n} catch (e) {}\n\nlet audioTranscript = '';\ntry {\n  const audioNode = $('Transcribe a recording').first().json;\n\n  if (typeof audioNode.content === 'string') {\n    audioTranscript = audioNode.content;\n  } else if (Array.isArray(audioNode.content?.parts)) {\n    audioTranscript = audioNode.content.parts.map((p) => p.text || '').join('\\n');\n  } else if (Array.isArray(audioNode.candidates?.[0]?.content?.parts)) {\n    audioTranscript = audioNode.candidates[0].content.parts.map((p) => p.text || '').join('\\n');\n  } else if (Array.isArray(audioNode.parts)) {\n    audioTranscript = audioNode.parts.map((p) => p.text || '').join('\\n');\n  } else {\n    audioTranscript =\n      audioNode.text ||\n      audioNode.transcript ||\n      audioNode.output ||\n      audioNode.result ||\n      '';\n  }\n} catch (e) {}\n\nconst pastedText = (form['Transcript'] || '').trim();\nconst sections = [];\nconst sources = [];\n\nif (pastedText) {\n  sections.push(`=== PASTED MEETING TRANSCRIPT ===\\n${pastedText}`);\n  sources.push('text');\n}\nif (pdfText.trim()) {\n  sections.push(`=== ATTACHED PDF DOCUMENT ===\\n${pdfText.trim()}`);\n  sources.push('pdf');\n}\nif (audioTranscript.trim()) {\n  sections.push(`=== TRANSCRIBED MEETING AUDIO ===\\n${audioTranscript.trim()}`);\n  sources.push('audio');\n}\n\nreturn [\n  {\n    json: {\n      ...form,\n      Transcript: sections.join('\\n\\n'),\n      input_sources: sources.join('+'),\n    },\n  },\n];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        704,
+        -128
+      ],
+      "id": "bd0f64f7-d653-4c67-b4a1-3ec8984d4e65",
+      "name": "Combine Inputs"
+    },
+    {
+      "parameters": {
+        "jsCode": "return [\n  {\n    json: $input.first().json,\n    binary: {\n      Meeting_Audio: $('Form trigger').first().binary.Meeting_Audio,\n    },\n  },\n];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        816,
+        -368
+      ],
+      "id": "edb4cb28-f17b-4c7c-91ae-64409c72d13d",
+      "name": "Restore Audio Binary"
+    },
+    {
+      "parameters": {
+        "resource": "audio",
+        "operation": "analyze",
+        "modelId": {
+          "__rl": true,
+          "value": "models/gemini-3.5-transcribe",
+          "mode": "list",
+          "cachedResultName": "Gemini 3.5 Transcribe"
+        },
+        "text": "Transcribe this meeting recording verbatim in plain text.\nInclude speaker labels (e.g., Speaker 1, Speaker 2, or names if mentioned) and approximate [MM:SS] timestamps.\nDo NOT summarize, paraphrase, or omit details—preserve exact requirement statements, numbers, dates, and stakeholder objections.",
+        "inputType": "binary",
+        "binaryPropertyName": "Meeting_Audio",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        1040,
+        -368
+      ],
+      "id": "7e33ec4c-d252-447e-80d9-5d76d0123e2f",
+      "name": "Transcribe a recording",
+      "credentials": {
+        "googlePalmApi": {
+          "id": "E0S6sMPkmt6JxvAR",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "18m-s4VwciJw9LPfHZbLljT9cTavM30YRQBF5yUcD0R8",
+          "mode": "list",
+          "cachedResultName": "Log run",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/18m-s4VwciJw9LPfHZbLljT9cTavM30YRQBF5yUcD0R8/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "BRD Generator Run Log",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/18m-s4VwciJw9LPfHZbLljT9cTavM30YRQBF5yUcD0R8/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "run_id": "=E{{ $execution.id }}",
+            "timestamp": "={{ $now.toISO() }}",
+            "started_at": "={{ $now.toISO() }}",
+            "project": "={{ $json['Project name'] }}",
+            "meeting_date": "={{ $json['Meeting date'] }}",
+            "jira_project_key": "={{ String($json['Jira project key']).toUpperCase() }}",
+            "input_sources": "={{ $json.input_sources }}",
+            "status": "started"
+          },
+          "matchingColumns": [
+            "run_id"
+          ],
+          "schema": [
+            {
+              "id": "timestamp",
+              "displayName": "timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "project",
+              "displayName": "project",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "jira_project_key",
+              "displayName": "jira_project_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "epic_key",
+              "displayName": "epic_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "epic_url",
+              "displayName": "epic_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "duration_sec",
+              "displayName": "duration_sec",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "requirements",
+              "displayName": "requirements",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "stories",
+              "displayName": "stories",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "risks",
+              "displayName": "risks",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "open_questions",
+              "displayName": "open_questions",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "flagged",
+              "displayName": "flagged",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "quote_failures",
+              "displayName": "quote_failures",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "unsupported_rate",
+              "displayName": "unsupported_rate",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "tokens",
+              "displayName": "tokens",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "model",
+              "displayName": "model",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "error_message",
+              "displayName": "error_message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "run_id",
+              "displayName": "run_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "execution_url",
+              "displayName": "execution_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "input_sources",
+              "displayName": "input_sources",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "meeting_date",
+              "displayName": "meeting_date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "started_at",
+              "displayName": "started_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "finished_at",
+              "displayName": "finished_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "story_keys",
+              "displayName": "story_keys",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "retries",
+              "displayName": "retries",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "error_description",
+              "displayName": "error_description",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "failed_node",
+              "displayName": "failed_node",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        832,
+        -128
+      ],
+      "id": "03eecee0-0d9c-4ed9-8a1d-dce2fcb7e597",
+      "name": "Log start",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "d2bYFQK6yo0vcUSF",
+          "name": "Google Sheets account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const run = $('Summarize run').first().json;\nconst b = $('Build BRD').first().json;\nconst data = $('Check output').first().json.data;\nconst keys = $('Prepare attachment').first().json.issue_keys ?? [];\nconst site = (run.epic_url.match(/https:\\/\\/([^.]+)\\./) || [])[1] || '';\n\nconst esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\\n/g, '<br>');\nconst link = (k) => k ? `<a href=\"https://${site}.atlassian.net/browse/${k}\">${k}</a>` : 'n/a';\nconst flag = (needs) => needs ? '<b style=\"color:#b42318\">REVIEW</b>' : '<span style=\"color:#067647\">OK</span>';\nconst TH = 'style=\"text-align:left;background:#3b2f7f;color:#fff;padding:6px;border:1px solid #ddd\"';\nconst TD = 'style=\"vertical-align:top;padding:6px;border:1px solid #ddd;font-size:13px\"';\nconst tr = (cells) => `<tr>${cells.map(c => `<td ${TD}>${c}</td>`).join('')}</tr>`;\nconst table = (heads, rows) =>\n  `<table style=\"border-collapse:collapse;width:100%\"><tr>${heads.map(h => `<th ${TH}>${h}</th>`).join('')}</tr>${rows.join('')}</table>`;\n\nconst storyDetail = (s) => data.user_stories.find(u => u.id === s.id) || {};\nconst reqById = Object.fromEntries(data.requirements.map(r => [r.id, r]));\nconst ticketsByReq = {};\nb.stories.forEach((s, i) => {\n  (storyDetail(s).requirement_ids ?? []).forEach(id => { (ticketsByReq[id] = ticketsByReq[id] || []).push(keys[i]); });\n});\n\nconst ticketRows = b.stories.map((s, i) => {\n  const linked = (storyDetail(s).requirement_ids ?? []).map(id => reqById[id]).filter(Boolean);\n  return tr([link(keys[i]), esc(s.summary), esc(s.description),\n    esc(linked.map(r => `${r.id} (${r.priority})`).join(', ') || 'none'), flag(s.needs_review)]);\n});\nconst reqRows = data.requirements.map(r => tr([\n  esc(r.id), esc(r.type), esc(r.priority),\n  `<b>${esc(r.title)}</b><br>${esc(r.description)}`,\n  (ticketsByReq[r.id] || []).map(k => link(k)).join(', ') || 'none',\n  flag(r.needs_review), `<i>\"${esc(r.source_quote)}\"</i>`\n]));\nconst order = { high: 0, medium: 1, low: 2 };\nconst riskRows = [...data.risks]\n  .sort((x, y) => (order[x.impact] ?? 3) - (order[y.impact] ?? 3))\n  .map(r => tr([esc(r.impact), esc(r.description), flag(r.needs_review), `<i>\"${esc(r.source_quote)}\"</i>`]));\nconst questions = data.open_questions\n  .map(q => `<li>${esc(q.question)} <i>(owner: ${esc(q.suggested_owner)})</i></li>`).join('');\n\nconst rt = b.stories.filter(s => s.needs_review).length;\nconst rr = data.requirements.filter(r => r.needs_review).length;\nconst rk = data.risks.filter(r => r.needs_review).length;\n\nconst html = `<div style=\"font-family:Arial,sans-serif;color:#222;max-width:960px\">\n<h2 style=\"margin:0 0 4px\">BRD draft ready: ${esc(run.project)}</h2>\n<p style=\"margin:0 0 12px;color:#555\">Epic ${link(run.epic_key)} | input: ${esc(run.input_sources || 'n/a')} | model: ${esc(run.model || 'n/a')} | ${run.duration_sec}s</p>\n<p><b>${b.stories.length}</b> tickets (${rt} need review), <b>${data.requirements.length}</b> requirements (${rr} need review), <b>${data.risks.length}</b> risks (${rk} need review), <b>${data.open_questions.length}</b> open questions. Quote failures: ${run.quote_failures}.</p>\n<h3>Jira tickets</h3>${table(['Ticket','Title','Description','Requirements','Review'], ticketRows)}\n<h3>Requirements</h3>${table(['ID','Type','Priority','Requirement','Tickets','Review','Source quote'], reqRows)}\n<h3>Risks</h3>${table(['Impact','Risk','Review','Source quote'], riskRows)}\n<h3>Open questions</h3><ul>${questions || '<li>None</li>'}</ul>\n<p style=\"color:#555\">REVIEW = low confidence, or a source quote that could not be verified in the transcript. The BRD file is attached to the Epic.</p>\n</div>`;\n\nreturn [{ json: {\n  email_subject: `BRD draft ready: ${run.project} (${run.epic_key}), ${b.stories.length} tickets, ${rt} need review`,\n  email_html: html\n}}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3936,
+        -192
+      ],
+      "id": "6ebc6e8d-f370-490a-898d-d95c65a24bfb",
+      "name": "Build email"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log start replaces the item with the sheet response, so restore the combined input\nreturn [{ json: $('Combine Inputs').first().json }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        -128
+      ],
+      "id": "4664d02a-b108-4265-991a-9fb986776407",
+      "name": "Restore input"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Build prompt": {
+      "main": [
+        [
+          {
+            "node": "Gemini call",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check output": {
+      "main": [
+        [
+          {
+            "node": "Route result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route result": {
+      "main": [
+        [
+          {
+            "node": "Build BRD",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build prompt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Stop and Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build BRD": {
+      "main": [
+        [
+          {
+            "node": "Create Epic",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Epic": {
+      "main": [
+        [
+          {
+            "node": "Prepare stories",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare stories": {
+      "main": [
+        [
+          {
+            "node": "Create stories",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create stories": {
+      "main": [
+        [
+          {
+            "node": "Prepare attachment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare attachment": {
+      "main": [
+        [
+          {
+            "node": "Attach BRD",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini call": {
+      "main": [
+        [
+          {
+            "node": "Check output",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nvidia fallback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate": {
+      "main": [
+        [
+          {
+            "node": "Build prompt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Stop and Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Form trigger": {
+      "main": [
+        [
+          {
+            "node": "Has PDF?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach BRD": {
+      "main": [
+        [
+          {
+            "node": "Summarize run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarize run": {
+      "main": [
+        [
+          {
+            "node": "Append row in sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append row in sheet": {
+      "main": [
+        [
+          {
+            "node": "Build email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nvidia fallback": {
+      "main": [
+        [
+          {
+            "node": "Check output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has PDF?": {
+      "main": [
+        [
+          {
+            "node": "Extract from File",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Has Audio?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract from File": {
+      "main": [
+        [
+          {
+            "node": "Has Audio?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Audio?": {
+      "main": [
+        [
+          {
+            "node": "Restore Audio Binary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Combine Inputs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Combine Inputs": {
+      "main": [
+        [
+          {
+            "node": "Log start",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore Audio Binary": {
+      "main": [
+        [
+          {
+            "node": "Transcribe a recording",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Transcribe a recording": {
+      "main": [
+        [
+          {
+            "node": "Combine Inputs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log start": {
+      "main": [
+        [
+          {
+            "node": "Restore input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build email": {
+      "main": [
+        [
+          {
+            "node": "Notify BA",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore input": {
+      "main": [
+        [
+          {
+            "node": "Validate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v0",
+    "binaryMode": "separate",
+    "timeSavedMode": "fixed",
+    "errorWorkflow": "ufODYGH79bspqGwO",
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": true
+  },
+  "versionId": "cf0cb73e-48f5-4329-ba53-a8b86c8568d2",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "dd8e470de1eb582d45013054479688ee425ff7e2becaa8d3cffe37a6d4cf5aa0"
+  },
+  "nodeGroups": [],
+  "id": "9lLkMHNVbl0uaGog",
+  "tags": []
+}
