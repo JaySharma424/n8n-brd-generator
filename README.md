@@ -26,41 +26,51 @@ Built with **dual-LLM failover** (Google Gemini + NVIDIA NIM), **verbatim source
 
 ## Architecture
 
-```
-flowchart TD
-    A[n8n Form Trigger] --> B{Has PDF?}
-    B -- Yes --> C[Extract PDF Text]
-    B -- No --> D{Has Audio?}
-    C --> D
-    D -- Yes --> E[Transcribe Audio via Gemini]
-    D -- No --> F[Combine Inputs]
-    E --> F
+```mermaid
+flowchart TB
+    subgraph S1["1. Multi-Modal Input Ingestion"]
+        direction TB
+        F([n8n Form Trigger]) --> P{PDF Attached?}
+        P -->|Yes| EP[Extract PDF Text]
+        P -->|No| AU{Audio Attached?}
+        EP --> AU
+        AU -->|Yes| TA[Transcribe Audio<br/>Gemini 3.5 Transcribe]
+        AU -->|No| CI[Combine All Inputs]
+        TA --> CI
+        CI --> LS[(Log 'started'<br/>Google Sheets)]
+        LS --> VAL{Length Valid?<br/>300 - 60k chars}
+    end
 
-    F --> G[Log Start to Google Sheets]
-    G --> H[Validate Length: 300 - 60,000 chars]
-    H -- Invalid --> ERR[Stop and Error]
-    H -- Valid --> I[Build Prompt & JSON Schema]
+    subgraph S2["2. Dual-LLM Extraction & Verification"]
+        direction TB
+        BP[Build Prompt &<br/>Strict JSON Schema] --> GEM[Primary LLM<br/>Gemini 4 Hydrogen]
+        GEM -->|API Error| NV[Fallback LLM<br/>NVIDIA NIM Nemotron]
+        GEM -->|Success| CHK[Validate JSON &<br/>Verify Source Quotes]
+        NV --> CHK
+        CHK --> RT{Validation Result}
+        RT -->|Invalid & Retries ≤ 2| BP
+    end
 
-    I --> J[Gemini API Call]
-    J -- Error --> K[NVIDIA NIM Fallback]
-    J -- Success --> L[Check Output & Verify Source Quotes]
-    K --> L
+    subgraph S3["3. Jira Provisioning & Reporting"]
+        direction TB
+        BRD[Build Markdown BRD<br/>& Jira Payloads] --> EPIC[Create Jira Epic]
+        EPIC --> TASKS[Bulk Create<br/>Jira Child Tasks]
+        TASKS --> ATT[Attach BRD .md<br/>to Epic]
+        ATT --> LOG[(Update 'success'<br/>Google Sheets)]
+        LOG --> MAIL[Send HTML Summary<br/>to BA via Gmail]
+    end
 
-    L --> M{Route Result}
-    M -- Invalid & Retries <= 2 --> I
-    M -- Invalid & Retries > 2 --> ERR
-    M -- Valid --> N[Build Markdown BRD & Jira Payloads]
+    subgraph S4["4. Dedicated Error Alert Workflow"]
+        direction LR
+        ERR([Stop & Error]) -.->|Triggers| ET[Error Trigger]
+        ET --> ELOG[(Log 'error'<br/>Google Sheets)]
+        ELOG --> EALERT[Send Failure Alert<br/>via Gmail]
+    end
 
-    N --> O[Create Jira Epic]
-    O --> P[Bulk Create Jira Tasks]
-    P --> Q[Attach BRD .md to Epic]
-    Q --> R[Summarize Run & Update Google Sheet]
-    R --> S[Build HTML Report & Email BA]
-
-    ERR -. Triggers .-> EA[Error Alert Workflow]
-    EA --> E1[Log Error to Google Sheet]
-    E1 --> E2[Send Failure Email via Gmail]
-
+    VAL -->|Valid| BP
+    VAL -->|Invalid| ERR
+    RT -->|Valid| BRD
+    RT -->|Failed > 2 Retries| ERR
 ```
 
 ## Repository Contents
@@ -190,9 +200,8 @@ Upon completion, the Business Analyst receives an HTML report containing:
 
 Create a sheet with the following header row (`run_id` is used as the upsert matching key):
 
-```
+```text
 timestamp | project | jira_project_key | epic_key | epic_url | duration_sec | requirements | stories | risks | open_questions | flagged | quote_failures | unsupported_rate | tokens | model | status | error_message | run_id | execution_url | input_sources | meeting_date | started_at | finished_at | story_keys | retries | error_description | failed_node
-
 ```
 
 ## Troubleshooting
